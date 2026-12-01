@@ -5,38 +5,6 @@ import 'package:get/get.dart';
 import 'package:image_picker/image_picker.dart';
 import '../services/placa_detector_service.dart';
 
-/// PlacaController gestiona el estado y flujo de trabajo para la detección de placas
-/// en dos modos independientes: Modo Cámara en Tiempo Real y Modo Galería.
-///
-/// --- CONTRATO GETX / PROPIEDADES .OBS PARA DESARROLLADORES DE UI ---
-///
-/// **Modo Cámara (CameraScanView):**
-/// - `RxBool isCameraInitialized`: `true` cuando el CameraController está listo.
-/// - `RxBool isScanning`: `true` cuando el escaneo continuo por flujo de imágenes está activo.
-/// - `Rxn<Rect> cameraPlateBoundingBox`: Coordenadas del recuadro de la placa detectada (0.0 a 1.0).
-/// - `RxString cameraDetectedText`: Texto de la placa detectada en vivo (ej. "1852PHD").
-/// - `RxDouble cameraConfidenceScore`: Confianza de la placa detectada (0.0 a 1.0).
-/// - `RxString cameraStatusMessage`: Mensaje de estado ("Reposo", "Escaneando...", "Placa detectada").
-///
-/// **Métodos Modo Cámara:**
-/// - `initCamera()`: Inicializa el visor de cámara en reposo (sin escaneo).
-/// - `startCameraScan()`: Activa el escaneo en tiempo real (procesa ~1 cuadro cada 250 ms).
-/// - `stopCameraScan()`: Detiene el flujo de imágenes del escaneo.
-/// - `resetCameraScan()`: Limpia los resultados actuales y reactiva el escaneo en vivo.
-/// - `disposeCamera()`: Detiene y libera los recursos de la cámara.
-///
-/// **Modo Galería (GalleryScanView):**
-/// - `RxnString galleryImagePath`: Ruta de la imagen seleccionada de la galería.
-/// - `RxBool isGalleryProcessing`: `true` mientras se ejecuta la inferencia de la imagen.
-/// - `Rxn<Rect> galleryPlateBoundingBox`: Coordenadas del recuadro de la placa sobre la foto.
-/// - `RxString galleryDetectedText`: Texto de la placa detectada en la foto.
-/// - `RxDouble galleryConfidenceScore`: Confianza de la detección en la foto.
-/// - `RxString galleryStatusMessage`: Mensaje de estado del escaneo de galería.
-///
-/// **Métodos Modo Galería:**
-/// - `pickGalleryImage()`: Abre el selector de imágenes de la galería.
-/// - `scanGalleryImage()`: Ejecuta la inferencia sobre la imagen seleccionada.
-/// - `resetGalleryScan()`: Limpia la imagen y resultados para permitir seleccionar otra foto.
 class PlacaController extends GetxController {
   final PlacaDetectorService _detectorService = Get.find<PlacaDetectorService>();
   final ImagePicker _imagePicker = ImagePicker();
@@ -75,7 +43,7 @@ class PlacaController extends GetxController {
       if (cameras.isNotEmpty) {
         cameraController = CameraController(
           cameras[0],
-          ResolutionPreset.medium,
+          ResolutionPreset.low,
           enableAudio: false,
           imageFormatGroup: ImageFormatGroup.yuv420,
         );
@@ -108,8 +76,8 @@ class PlacaController extends GetxController {
       if (_isStreamBusy) return;
 
       final now = DateTime.now().millisecondsSinceEpoch;
-      // Intervalo mínimo de ~250 ms entre análisis para no saturar la CPU
-      if (now - _lastFrameTime < 250) return;
+      // Procesar ~1 cuadro cada 900 ms para mantener la cámara fluida a 30-60 FPS
+      if (now - _lastFrameTime < 600) return;
 
       _isStreamBusy = true;
       _lastFrameTime = now;
@@ -122,17 +90,15 @@ class PlacaController extends GetxController {
     try {
       final result = await _detectorService.processCameraImage(image, sensorOrientation);
       if (result != null && isScanning.value) {
-        // Al detectar una placa válida con suficiente confianza, detener escaneo automáticamente y congelar
         if (result.text.isNotEmpty &&
             result.text != 'NO DETECTADO' &&
             result.text != 'ERROR' &&
-            result.confidence >= 0.40) {
-          
+            result.confidence >= 0.28) {
           cameraDetectedText.value = result.text;
           cameraConfidenceScore.value = result.confidence;
           cameraPlateBoundingBox.value = result.boundingBox;
           cameraStatusMessage.value = '¡Placa detectada y congelada!';
-          
+
           await stopCameraScan();
         }
       }

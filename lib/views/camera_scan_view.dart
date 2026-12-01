@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import '../controllers/placa_controller.dart';
 import '../widgets/plate_overlay_painter.dart';
-
+import '../widgets/bolivia_plate_card.dart';
 class CameraScanView extends StatefulWidget {
   const CameraScanView({super.key});
 
@@ -121,51 +121,15 @@ class _CameraScanViewState extends State<CameraScanView> {
                 children: [
                   // Results Banner (when plate detected)
                   Obx(() {
-                    final text = controller.cameraDetectedText.value;
-                    final score = controller.cameraConfidenceScore.value;
+  final text = controller.cameraDetectedText.value;
+  final score = controller.cameraConfidenceScore.value;
+  if (text.isEmpty) return const SizedBox.shrink();
 
-                    if (text.isEmpty) return const SizedBox.shrink();
-
-                    return Container(
-                      margin: const EdgeInsets.only(bottom: 12),
-                      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 20),
-                      decoration: BoxDecoration(
-                        color: Colors.green.shade50,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.green.shade400, width: 2),
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Text(
-                            'PLACA DETECTADA:',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.bold,
-                              color: Colors.indigo,
-                            ),
-                          ),
-                          Text(
-                            text,
-                            style: TextStyle(
-                              fontSize: 26,
-                              fontWeight: FontWeight.bold,
-                              letterSpacing: 2.0,
-                              color: Colors.green.shade800,
-                            ),
-                          ),
-                          Text(
-                            '${(score * 100).toStringAsFixed(0)}%',
-                            style: const TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.grey,
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  }),
+  return BoliviaPlateCard(
+    plateText: text,
+    confidence: score,
+  );
+}),
 
                   // Dynamic Action Button
                   Obx(() {

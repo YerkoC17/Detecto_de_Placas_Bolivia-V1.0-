@@ -7,42 +7,146 @@ class HomeView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    const Color plateBlue = Color(0xFF0D2B6B);
+
     return Scaffold(
       body: Container(
         width: double.infinity,
-        decoration: BoxDecoration(
+        decoration: const BoxDecoration(
           gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
             colors: [
-              Colors.indigo.shade900,
-              Colors.indigo.shade600,
-              Colors.indigo.shade400,
+              Color(0xFF0A1F4D),
+              Color(0xFF1A3A8A),
+              Color(0xFF2B54B8),
             ],
           ),
         ),
         child: SafeArea(
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 32.0),
+            padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 24.0),
             child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
               children: [
+                // Encabezado superior con insignia offline
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(3),
+                          child: Column(
+                            children: [
+                              Container(width: 22, height: 4, color: const Color(0xFFD52B1E)),
+                              Container(width: 22, height: 4, color: const Color(0xFFF9E300)),
+                              Container(width: 22, height: 4, color: const Color(0xFF007934)),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        const Text(
+                          'BOLIVIA • ANPR',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            letterSpacing: 1.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: Colors.greenAccent.withValues(alpha: 0.18),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: Colors.greenAccent.withValues(alpha: 0.5)),
+                      ),
+                      child: const Row(
+                        children: [
+                          Icon(Icons.offline_bolt_rounded, color: Colors.greenAccent, size: 14),
+                          SizedBox(width: 4),
+                          Text(
+                            '100% Offline',
+                            style: TextStyle(
+                              color: Colors.greenAccent,
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+
                 const Spacer(),
 
-                // App Icon & Title
+                // Vista previa decorativa estilo Placa Boliviana
                 Container(
-                  padding: const EdgeInsets.all(20),
+                  padding: const EdgeInsets.all(6),
                   decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.15),
-                    shape: BoxShape.circle,
-                  ),
-                  child: const Icon(
-                    Icons.directions_car_rounded,
-                    size: 80,
                     color: Colors.white,
+                    borderRadius: BorderRadius.circular(16),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.25),
+                        blurRadius: 18,
+                        offset: const Offset(0, 8),
+                      ),
+                    ],
+                  ),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(11),
+                      border: Border.all(color: plateBlue, width: 3),
+                    ),
+                    child: Column(
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(2),
+                              child: Column(
+                                children: [
+                                  Container(width: 18, height: 3, color: const Color(0xFFD52B1E)),
+                                  Container(width: 18, height: 3, color: const Color(0xFFF9E300)),
+                                  Container(width: 18, height: 3, color: const Color(0xFF007934)),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            const Text(
+                              'BOLIVIA',
+                              style: TextStyle(
+                                color: plateBlue,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w900,
+                                letterSpacing: 3.0,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        const Text(
+                          '1852 PHD',
+                          style: TextStyle(
+                            color: plateBlue,
+                            fontSize: 28,
+                            fontWeight: FontWeight.w900,
+                            letterSpacing: 3.0,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-                const SizedBox(height: 24),
+
+                const SizedBox(height: 28),
 
                 const Text(
                   'Detector de Placas',
@@ -51,37 +155,36 @@ class HomeView extends StatelessWidget {
                     fontSize: 32,
                     fontWeight: FontWeight.bold,
                     color: Colors.white,
-                    letterSpacing: 1.1,
+                    letterSpacing: 0.8,
                   ),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 10),
                 Text(
-                  'Reconocimiento vehicular 100% Offline\n(YOLOv8 + OCR EMNIST)',
+                  'Escaneo vehicular en tiempo real e imágenes de galería mediante YOLOv8 y OCR EMNIST.',
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 15,
-                    color: Colors.indigo.shade100,
-                    height: 1.4,
+                    fontSize: 14,
+                    color: Colors.white.withValues(alpha: 0.8),
+                    height: 1.45,
                   ),
                 ),
 
                 const Spacer(),
 
-                // Buttons Section
+                // Botones principales de acción
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    // Mode 1: Live Camera Scan Button
                     ElevatedButton.icon(
                       onPressed: () => Get.toNamed(AppRoutes.cameraScan),
-                      icon: const Icon(Icons.videocam_rounded, size: 28),
+                      icon: const Icon(Icons.videocam_rounded, size: 26),
                       label: const Text(
-                        'Modo Cámara',
-                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                        'Escanear con Cámara',
+                        style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
                       ),
                       style: ElevatedButton.styleFrom(
                         backgroundColor: Colors.white,
-                        foregroundColor: Colors.indigo.shade900,
+                        foregroundColor: plateBlue,
                         padding: const EdgeInsets.symmetric(vertical: 18),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(16),
@@ -89,19 +192,17 @@ class HomeView extends StatelessWidget {
                         elevation: 6,
                       ),
                     ),
-                    const SizedBox(height: 16),
-
-                    // Mode 2: Gallery Upload Button
+                    const SizedBox(height: 14),
                     OutlinedButton.icon(
                       onPressed: () => Get.toNamed(AppRoutes.galleryScan),
-                      icon: const Icon(Icons.photo_library_rounded, size: 28),
+                      icon: const Icon(Icons.photo_library_rounded, size: 26),
                       label: const Text(
-                        'Subir de la Galería',
-                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                        'Cargar desde Galería',
+                        style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
                       ),
                       style: OutlinedButton.styleFrom(
                         foregroundColor: Colors.white,
-                        side: const BorderSide(color: Colors.white, width: 2),
+                        side: const BorderSide(color: Colors.white70, width: 2),
                         padding: const EdgeInsets.symmetric(vertical: 18),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(16),
@@ -111,14 +212,26 @@ class HomeView extends StatelessWidget {
                   ],
                 ),
 
-                const Spacer(),
+                const SizedBox(height: 24),
 
-                // Footer Note
-                Text(
-                  'GetX Architecture • TFLite Offline',
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.6),
-                    fontSize: 12,
+                // Tarjeta de consejo rápido
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(Icons.lightbulb_outline_rounded, color: Colors.amberAccent, size: 20),
+                      SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Mantén la placa centrada, horizontal y con buena iluminación para mayor precisión.',
+                          style: TextStyle(color: Colors.white70, fontSize: 12),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],

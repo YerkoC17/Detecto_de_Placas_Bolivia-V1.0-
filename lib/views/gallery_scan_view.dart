@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import '../controllers/placa_controller.dart';
 import '../widgets/plate_overlay_painter.dart';
+import '../widgets/bolivia_plate_card.dart';
 
 class GalleryScanView extends GetView<PlacaController> {
   const GalleryScanView({super.key});
@@ -24,7 +25,6 @@ class GalleryScanView extends GetView<PlacaController> {
       ),
       body: Column(
         children: [
-          // Status bar
           Obx(() => Container(
                 width: double.infinity,
                 color: Colors.indigo.shade50,
@@ -47,7 +47,6 @@ class GalleryScanView extends GetView<PlacaController> {
                 ),
               )),
 
-          // Image Preview Container & Custom Paint Overlay
           Expanded(
             child: Container(
               margin: const EdgeInsets.all(16),
@@ -91,152 +90,116 @@ class GalleryScanView extends GetView<PlacaController> {
                     );
                   }
 
-                  return Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      Image.file(
-                        File(imagePath),
-                        fit: BoxFit.contain,
-                      ),
-                      // Custom painter overlay for red bounding box and green text
-                      Obx(() => CustomPaint(
-                            painter: PlateOverlayPainter(
-                              plateBoundingBox: controller.galleryPlateBoundingBox.value,
-                              detectedText: controller.galleryDetectedText.value,
-                              confidenceScore: controller.galleryConfidenceScore.value,
-                            ),
-                          )),
-                    ],
+                  return Center(
+                    child: Stack(
+                      children: [
+                        Image.file(
+                          File(imagePath),
+                          fit: BoxFit.contain,
+                        ),
+                        Positioned.fill(
+                          child: Obx(() => CustomPaint(
+                                painter: PlateOverlayPainter(
+                                  plateBoundingBox: controller.galleryPlateBoundingBox.value,
+                                  detectedText: controller.galleryDetectedText.value,
+                                  confidenceScore: controller.galleryConfidenceScore.value,
+                                ),
+                              )),
+                        ),
+                      ],
+                    ),
                   );
                 }),
               ),
             ),
           ),
 
-          // Bottom Action Panel & Results
-          Container(
-            padding: const EdgeInsets.all(16.0),
-            color: Colors.white,
-            child: Column(
-              children: [
-                // Detected Result Banner
-                Obx(() {
-                  final text = controller.galleryDetectedText.value;
-                  final score = controller.galleryConfidenceScore.value;
+          SafeArea(
+            top: false,
+            child: Container(
+              padding: const EdgeInsets.all(16.0),
+              color: Colors.white,
+              child: Column(
+                children: [
+                  Obx(() {
+                    final text = controller.galleryDetectedText.value;
+                    final score = controller.galleryConfidenceScore.value;
 
-                  if (text.isEmpty) return const SizedBox.shrink();
+                    if (text.isEmpty) return const SizedBox.shrink();
 
-                  return Container(
-                    margin: const EdgeInsets.only(bottom: 12),
-                    padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 20),
-                    decoration: BoxDecoration(
-                      color: text == 'NO DETECTADO' || text == 'ERROR' ? Colors.red.shade50 : Colors.green.shade50,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: text == 'NO DETECTADO' || text == 'ERROR' ? Colors.red.shade300 : Colors.green.shade400,
-                        width: 2,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text(
-                          'PLACA DETECTADA:',
-                          style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.indigo,
-                          ),
-                        ),
-                        Text(
-                          text,
-                          style: TextStyle(
-                            fontSize: 26,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: 2.0,
-                            color: text == 'NO DETECTADO' || text == 'ERROR' ? Colors.red.shade700 : Colors.green.shade800,
-                          ),
-                        ),
-                        Text(
-                          score > 0 ? '${(score * 100).toStringAsFixed(0)}%' : '',
-                          style: const TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                            color: Colors.grey,
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                }),
-
-                // Dynamic Action Buttons
-                Obx(() {
-                  final imagePath = controller.galleryImagePath.value;
-                  final isProcessing = controller.isGalleryProcessing.value;
-                  final detectedText = controller.galleryDetectedText.value;
-
-                  if (imagePath == null || imagePath.isEmpty) {
-                    return const SizedBox.shrink();
-                  }
-
-                  if (isProcessing) {
-                    return const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 10),
-                      child: CircularProgressIndicator(),
+                    return BoliviaPlateCard(
+                      plateText: text,
+                      confidence: score,
                     );
-                  }
+                  }),
 
-                  if (detectedText.isNotEmpty) {
-                    return Row(
-                      children: [
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: () => controller.pickGalleryImage(),
-                            icon: const Icon(Icons.photo_library),
-                            label: const Text('Cambiar Foto'),
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: Colors.indigo,
-                              minimumSize: const Size.fromHeight(50),
-                              side: const BorderSide(color: Colors.indigo, width: 1.5),
+                  Obx(() {
+                    final imagePath = controller.galleryImagePath.value;
+                    final isProcessing = controller.isGalleryProcessing.value;
+                    final detectedText = controller.galleryDetectedText.value;
+
+                    if (imagePath == null || imagePath.isEmpty) {
+                      return const SizedBox.shrink();
+                    }
+
+                    if (isProcessing) {
+                      return const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 10),
+                        child: CircularProgressIndicator(),
+                      );
+                    }
+
+                    if (detectedText.isNotEmpty) {
+                      return Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () => controller.pickGalleryImage(),
+                              icon: const Icon(Icons.photo_library),
+                              label: const Text('Cambiar Foto'),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.indigo,
+                                minimumSize: const Size.fromHeight(50),
+                                side: const BorderSide(color: Colors.indigo, width: 1.5),
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: ElevatedButton.icon(
-                            onPressed: () => controller.scanGalleryImage(),
-                            icon: const Icon(Icons.refresh_rounded),
-                            label: const Text('Volver a escanear'),
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.indigo,
-                              foregroundColor: Colors.white,
-                              minimumSize: const Size.fromHeight(50),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: ElevatedButton.icon(
+                              onPressed: () => controller.scanGalleryImage(),
+                              icon: const Icon(Icons.refresh_rounded),
+                              label: const Text('Volver a escanear'),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: Colors.indigo,
+                                foregroundColor: Colors.white,
+                                minimumSize: const Size.fromHeight(50),
+                              ),
                             ),
                           ),
-                        ),
-                      ],
-                    );
-                  }
+                        ],
+                      );
+                    }
 
-                  return ElevatedButton.icon(
-                    onPressed: () => controller.scanGalleryImage(),
-                    icon: const Icon(Icons.search_rounded),
-                    label: const Text(
-                      'Escanear imagen',
-                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                    ),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.indigo,
-                      foregroundColor: Colors.white,
-                      minimumSize: const Size.fromHeight(52),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
+                    return ElevatedButton.icon(
+                      onPressed: () => controller.scanGalleryImage(),
+                      icon: const Icon(Icons.search_rounded),
+                      label: const Text(
+                        'Escanear imagen',
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
                       ),
-                    ),
-                  );
-                }),
-              ],
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.indigo,
+                        foregroundColor: Colors.white,
+                        minimumSize: const Size.fromHeight(52),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    );
+                  }),
+                ],
+              ),
             ),
           ),
         ],
