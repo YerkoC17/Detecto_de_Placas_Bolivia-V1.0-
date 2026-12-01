@@ -1,11 +1,94 @@
 import 'dart:io';
 import 'dart:math';
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:image/image.dart' as img;
 import 'package:tflite_flutter/tflite_flutter.dart';
 import '../models/placa_result_model.dart';
+
+/// DTO para transferir planos de imagen YUV420 de forma segura entre Isolates
+class YuvFrameData {
+  final Uint8List yBytes;
+  final Uint8List uBytes;
+  final Uint8List vBytes;
+  final int width;
+  final int height;
+  final int yRowStride;
+  final int uvRowStride;
+  final int uvPixelStride;
+  final int sensorOrientation;
+
+  YuvFrameData({
+    required this.yBytes,
+    required this.uBytes,
+    required this.vBytes,
+    required this.width,
+    required this.height,
+    required this.yRowStride,
+    required this.uvRowStride,
+    required this.uvPixelStride,
+    required this.sensorOrientation,
+  });
+}
+
+/// Función de nivel superior ejecutada fuera del hilo principal UI mediante `compute(...)`
+img.Image? convertYuvToRgbIsolate(YuvFrameData data) {
+  try {
+    final int width = data.width;
+    final int height = data.height;
+    if (width <= 0 || height <= 0) return null;
+
+    final img.Image rgb = img.Image(width: width, height: height);
+    final Uint8List yBuffer = data.yBytes;
+    final Uint8List uBuffer = data.uBytes;
+    final Uint8List vBuffer = data.vBytes;
+
+    final int yRowStride = data.yRowStride;
+    final int uvRowStride = data.uvRowStride;
+    final int uvPixelStride = data.uvPixelStride;
+
+    for (int h = 0; h < height; h++) {
+      final int yRowOffset = h * yRowStride;
+      final int uvH = h ~/ 2;
+      final int uvRowOffset = uvH * uvRowStride;
+
+      for (int w = 0; w < width; w++) {
+        final int yIndex = yRowOffset + w;
+        if (yIndex >= yBuffer.length) continue;
+        final int y = yBuffer[yIndex];
+
+        final int uvW = w ~/ 2;
+        final int uvIndex = uvRowOffset + uvW * uvPixelStride;
+        if (uvIndex >= uBuffer.length || uvIndex >= vBuffer.length) continue;
+
+        final int u = uBuffer[uvIndex] - 128;
+        final int v = vBuffer[uvIndex] - 128;
+
+        int r = (y + 1.402 * v).round().clamp(0, 255);
+        int g = (y - 0.344136 * u - 0.714136 * v).round().clamp(0, 255);
+        int b = (y + 1.772 * u).round().clamp(0, 255);
+
+        rgb.setPixel(w, h, img.ColorRgb8(r, g, b));
+      }
+    }
+
+    img.Image rotated = rgb;
+    if (data.sensorOrientation == 90) {
+      rotated = img.copyRotate(rgb, angle: 90);
+    } else if (data.sensorOrientation == 270) {
+      rotated = img.copyRotate(rgb, angle: 270);
+    } else if (data.sensorOrientation == 180) {
+      rotated = img.copyRotate(rgb, angle: 180);
+    }
+
+    return rotated;
+  } on Object catch (e, stack) {
+    debugPrint('Error en convertYuvToRgbIsolate: $e\n$stack');
+    return null;
+  }
+}
 
 class PlacaDetectorService extends GetxService {
   Interpreter? _detectorInterpreter;
@@ -13,6 +96,21 @@ class PlacaDetectorService extends GetxService {
 
   final RxBool isInitialized = false.obs;
   final RxString initializationError = ''.obs;
+
+  // Mutex para prevenir carreras nativas en C++
+  bool _isRunningInference = false;
+
+  // Formato detectado dinámicamente de YOLOv8
+  bool _isYoloNHWC = true;
+
+  // Orientación para EMNIST: `false` para matriz estándar fila-columna [y][x] (OpenCV/Keras util.py)
+  static const bool transposeForEmnist = false;
+
+  // Buffers pre-asignados reutilizables
+  dynamic _yoloInputBuffer;
+  List<dynamic>? _yoloOutputBuffer;
+  List<List<List<List<double>>>>? _emnistInputBuffer;
+  List<List<double>>? _emnistOutputBuffer;
 
   static const String classLabels = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
@@ -45,14 +143,75 @@ class PlacaDetectorService extends GetxService {
       _detectorInterpreter = await Interpreter.fromAsset(
         'assets/models/license_plate_detector.tflite',
       );
+
+      var dInput = _detectorInterpreter!.getInputTensor(0);
+      var dOutput = _detectorInterpreter!.getOutputTensor(0);
+      debugPrint('YOLOv8 Input Tensor: shape=${dInput.shape}, type=${dInput.type}');
+      debugPrint('YOLOv8 Output Tensor: shape=${dOutput.shape}, type=${dOutput.type}');
+
       _emnistInterpreter = await Interpreter.fromAsset(
         'assets/models/char_classifier_emnist.tflite',
       );
+
+      var eInput = _emnistInterpreter!.getInputTensor(0);
+      var eOutput = _emnistInterpreter!.getOutputTensor(0);
+      debugPrint('EMNIST Input Tensor: shape=${eInput.shape}, type=${eInput.type}');
+      debugPrint('EMNIST Output Tensor: shape=${eOutput.shape}, type=${eOutput.type}');
+
+      _isYoloNHWC = dInput.shape.length >= 4 && dInput.shape[3] == 3;
+      int yoloH = _isYoloNHWC ? dInput.shape[1] : dInput.shape[2];
+      int yoloW = _isYoloNHWC ? dInput.shape[2] : dInput.shape[3];
+
+      if (_isYoloNHWC) {
+        _yoloInputBuffer = List.generate(
+          1,
+          (_) => List.generate(
+            yoloH,
+            (_) => List.generate(
+              yoloW,
+              (_) => List.filled(3, 0.0),
+            ),
+          ),
+        );
+      } else {
+        _yoloInputBuffer = List.generate(
+          1,
+          (_) => List.generate(
+            3,
+            (_) => List.generate(
+              yoloH,
+              (_) => List.filled(yoloW, 0.0),
+            ),
+          ),
+        );
+      }
+
+      _yoloOutputBuffer = List.generate(
+        dOutput.shape[0],
+        (_) => List.generate(
+          dOutput.shape[1],
+          (_) => List.filled(dOutput.shape.length > 2 ? dOutput.shape[2] : 1, 0.0),
+        ),
+      );
+
+      _emnistInputBuffer = List.generate(
+        1,
+        (_) => List.generate(
+          28,
+          (_) => List.generate(
+            28,
+            (_) => List.filled(1, 0.0),
+          ),
+        ),
+      );
+
+      _emnistOutputBuffer = List.generate(1, (_) => List.filled(36, 0.0));
+
       isInitialized.value = true;
-    } catch (e) {
+    } on Object catch (e, stack) {
       initializationError.value = e.toString();
       isInitialized.value = false;
-      debugPrint('Error loading TFLite models: $e');
+      debugPrint('Error grave al cargar modelos TFLite: $e\n$stack');
     }
   }
 
@@ -95,9 +254,48 @@ class PlacaDetectorService extends GetxService {
     return licensePlate;
   }
 
-  List<double> formatCharForEmnist(img.Image charBin) {
+  /// Verifica la polaridad de Otsu (Fondo NEGRO 0, Carácter BLANCO 255)
+  img.Image _ensureWhiteOnBlack(img.Image charBin) {
+    int w = charBin.width;
+    int h = charBin.height;
+    if (w <= 0 || h <= 0) return charBin;
+
+    int whiteBorderPixels = 0;
+    int totalBorderPixels = 0;
+
+    for (int x = 0; x < w; x++) {
+      if (charBin.getPixel(x, 0).r > 127) whiteBorderPixels++;
+      if (charBin.getPixel(x, h - 1).r > 127) whiteBorderPixels++;
+      totalBorderPixels += 2;
+    }
+    for (int y = 0; y < h; y++) {
+      if (charBin.getPixel(0, y).r > 127) whiteBorderPixels++;
+      if (charBin.getPixel(w - 1, y).r > 127) whiteBorderPixels++;
+      totalBorderPixels += 2;
+    }
+
+    if (whiteBorderPixels > (totalBorderPixels * 0.5)) {
+      img.Image inverted = img.Image(width: w, height: h);
+      for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+          int v = 255 - charBin.getPixel(x, y).r.toInt();
+          inverted.setPixel(x, y, img.ColorRgb8(v, v, v));
+        }
+      }
+      return inverted;
+    }
+    return charBin;
+  }
+
+  /// Centrado sobre lienzo negro cuadrado con padding (20%) antes de escalar a 28x28 (sin sobre-dilatación)
+  List<double> formatCharForEmnist(img.Image charBinInput) {
+    img.Image charBin = _ensureWhiteOnBlack(charBinInput);
+
     int h = charBin.height;
     int w = charBin.width;
+    if (h <= 0 || w <= 0) return List.filled(28 * 28, 0.0);
+
+    // Padding cuadrado del 20% para mantener proporciones limpias
     int padding = max(4, (max(h, w) * 0.20).toInt());
     int squareSize = max(h, w) + (padding * 2);
 
@@ -109,14 +307,20 @@ class PlacaDetectorService extends GetxService {
 
     img.compositeImage(squareCanvas, charBin, dstX: xOffset, dstY: yOffset);
 
-    img.Image resized = img.copyResize(squareCanvas, width: 28, height: 28, interpolation: img.Interpolation.average);
+    // Escalar a 28x28 promediando píxeles
+    img.Image resized = img.copyResize(
+      squareCanvas,
+      width: 28,
+      height: 28,
+      interpolation: img.Interpolation.average,
+    );
 
     List<double> normalized = List.filled(28 * 28, 0.0);
     int idx = 0;
     for (int y = 0; y < 28; y++) {
       for (int x = 0; x < 28; x++) {
         var pixel = resized.getPixel(x, y);
-        double val = pixel.r / 255.0;
+        double val = pixel.r / 255.0; // Normalizado [0.0, 1.0]
         normalized[idx++] = val;
       }
     }
@@ -135,9 +339,9 @@ class PlacaDetectorService extends GetxService {
 
       originalImage = img.bakeOrientation(originalImage);
 
-      return _runInference(originalImage);
-    } catch (e) {
-      debugPrint('Error processing image file: $e');
+      return _runInference(originalImage, isGalleryMode: true);
+    } on Object catch (e, stack) {
+      debugPrint('Error en processImageFile: $e\n$stack');
       return null;
     }
   }
@@ -145,323 +349,346 @@ class PlacaDetectorService extends GetxService {
   Future<PlacaResultModel?> processCameraImage(CameraImage cameraImage, int sensorOrientation) async {
     if (!isInitialized.value) await loadModels();
     try {
-      img.Image? rgbImage = _convertCameraImageToImage(cameraImage);
+      if (cameraImage.format.group != ImageFormatGroup.yuv420) return null;
+
+      final frameData = YuvFrameData(
+        yBytes: Uint8List.fromList(cameraImage.planes[0].bytes),
+        uBytes: Uint8List.fromList(cameraImage.planes[1].bytes),
+        vBytes: Uint8List.fromList(cameraImage.planes[2].bytes),
+        width: cameraImage.width,
+        height: cameraImage.height,
+        yRowStride: cameraImage.planes[0].bytesPerRow,
+        uvRowStride: cameraImage.planes[1].bytesPerRow,
+        uvPixelStride: cameraImage.planes[1].bytesPerPixel ?? 1,
+        sensorOrientation: sensorOrientation,
+      );
+
+      img.Image? rgbImage = await compute(convertYuvToRgbIsolate, frameData);
       if (rgbImage == null) return null;
 
-      if (sensorOrientation == 90) {
-        rgbImage = img.copyRotate(rgbImage, angle: 90);
-      } else if (sensorOrientation == 270) {
-        rgbImage = img.copyRotate(rgbImage, angle: 270);
-      } else if (sensorOrientation == 180) {
-        rgbImage = img.copyRotate(rgbImage, angle: 180);
-      }
-
-      return _runInference(rgbImage);
-    } catch (e) {
-      debugPrint('Error processing camera image: $e');
+      return _runInference(rgbImage, isGalleryMode: false);
+    } on Object catch (e, stack) {
+      debugPrint('Error en processCameraImage: $e\n$stack');
       return null;
     }
   }
 
-  img.Image? _convertCameraImageToImage(CameraImage image) {
-    try {
-      final int width = image.width;
-      final int height = image.height;
-
-      if (image.format.group == ImageFormatGroup.yuv420) {
-        final img.Image rgb = img.Image(width: width, height: height);
-        final Plane yPlane = image.planes[0];
-        final Plane uPlane = image.planes[1];
-        final Plane vPlane = image.planes[2];
-
-        final int yRowStride = yPlane.bytesPerRow;
-        final int uvRowStride = uPlane.bytesPerRow;
-        final int uvPixelStride = uPlane.bytesPerPixel ?? 1;
-
-        for (int h = 0; h < height; h++) {
-          for (int w = 0; w < width; w++) {
-            final int yIndex = h * yRowStride + w;
-            final int y = yPlane.bytes[yIndex];
-
-            final int uvH = h ~/ 2;
-            final int uvW = w ~/ 2;
-            final int uvIndex = uvH * uvRowStride + uvW * uvPixelStride;
-
-            final int u = uPlane.bytes[uvIndex] - 128;
-            final int v = vPlane.bytes[uvIndex] - 128;
-
-            int r = (y + 1.402 * v).round().clamp(0, 255);
-            int g = (y - 0.344136 * u - 0.714136 * v).round().clamp(0, 255);
-            int b = (y + 1.772 * u).round().clamp(0, 255);
-
-            rgb.setPixel(w, h, img.ColorRgb8(r, g, b));
-          }
-        }
-        return rgb;
-      } else if (image.format.group == ImageFormatGroup.bgra8888) {
-        final Plane plane = image.planes[0];
-        return img.Image.fromBytes(
-          width: width,
-          height: height,
-          bytes: plane.bytes.buffer,
-          rowStride: plane.bytesPerRow,
-          order: img.ChannelOrder.bgra,
-        );
-      }
-    } catch (e) {
-      debugPrint('Error converting CameraImage: $e');
-    }
-    return null;
-  }
-
-  PlacaResultModel? _runInference(img.Image originalImage) {
+  PlacaResultModel? _runInference(img.Image originalImage, {bool isGalleryMode = false}) {
+    if (_isRunningInference) return null;
     if (_detectorInterpreter == null || _emnistInterpreter == null) return null;
+    if (_yoloInputBuffer == null || _yoloOutputBuffer == null) return null;
+    if (originalImage.width <= 0 || originalImage.height <= 0) return null;
 
-    int targetW = 640;
-    int targetH = 640;
-    img.Image letterboxImg = img.Image(width: targetW, height: targetH);
-    img.fill(letterboxImg, color: img.ColorRgb8(114, 114, 114));
+    _isRunningInference = true;
 
-    double scale = min(targetW / originalImage.width, targetH / originalImage.height);
-    int newW = (originalImage.width * scale).toInt();
-    int newH = (originalImage.height * scale).toInt();
-    int padX = (targetW - newW) ~/ 2;
-    int padY = (targetH - newH) ~/ 2;
+    try {
+      int targetW = 640;
+      int targetH = 640;
+      img.Image letterboxImg = img.Image(width: targetW, height: targetH);
+      img.fill(letterboxImg, color: img.ColorRgb8(114, 114, 114));
 
-    img.Image resizedOriginal = img.copyResize(originalImage, width: newW, height: newH);
-    img.compositeImage(letterboxImg, resizedOriginal, dstX: padX, dstY: padY);
+      double scale = min(targetW / originalImage.width, targetH / originalImage.height);
+      int newW = (originalImage.width * scale).toInt().clamp(1, targetW);
+      int newH = (originalImage.height * scale).toInt().clamp(1, targetH);
+      int padX = (targetW - newW) ~/ 2;
+      int padY = (targetH - newH) ~/ 2;
 
-    var inputTensor = List.generate(
-      1,
-      (_) => List.generate(
-        targetH,
-        (y) => List.generate(
-          targetW,
-          (x) {
+      img.Image resizedOriginal = img.copyResize(originalImage, width: newW, height: newH);
+      img.compositeImage(letterboxImg, resizedOriginal, dstX: padX, dstY: padY);
+
+      if (_isYoloNHWC) {
+        for (int y = 0; y < targetH; y++) {
+          for (int x = 0; x < targetW; x++) {
             var pixel = letterboxImg.getPixel(x, y);
-            return [pixel.r / 255.0, pixel.g / 255.0, pixel.b / 255.0];
-          },
-        ),
-      ),
-    );
-
-    var outputShape = _detectorInterpreter!.getOutputTensor(0).shape;
-    var outputBuffer = List.generate(
-      outputShape[0],
-      (_) => List.generate(
-        outputShape[1],
-        (_) => List.filled(outputShape.length > 2 ? outputShape[2] : 1, 0.0),
-      ),
-    );
-
-    _detectorInterpreter!.run(inputTensor, outputBuffer);
-
-    Rect? bestPlateRectNormalized;
-    double bestScore = 0.0;
-
-    int numFeatures = outputBuffer[0].length;
-    int numPredictions = outputBuffer[0][0].length;
-
-    for (int i = 0; i < numPredictions; i++) {
-      double confidence = 0.0;
-      double xc = 0.0, yc = 0.0, w = 0.0, h = 0.0;
-
-      if (numFeatures >= 5) {
-        xc = outputBuffer[0][0][i];
-        yc = outputBuffer[0][1][i];
-        w = outputBuffer[0][2][i];
-        h = outputBuffer[0][3][i];
-        confidence = outputBuffer[0][4][i];
-      }
-
-      if (confidence > bestScore && confidence > 0.3) {
-        bestScore = confidence;
-        double x1 = xc - w / 2;
-        double y1 = yc - h / 2;
-        double x2 = xc + w / 2;
-        double y2 = yc + h / 2;
-
-        double origX1 = ((x1 - padX) / scale) / originalImage.width;
-        double origY1 = ((y1 - padY) / scale) / originalImage.height;
-        double origX2 = ((x2 - padX) / scale) / originalImage.width;
-        double origY2 = ((y2 - padY) / scale) / originalImage.height;
-
-        bestPlateRectNormalized = Rect.fromLTRB(
-          origX1.clamp(0.0, 1.0),
-          origY1.clamp(0.0, 1.0),
-          origX2.clamp(0.0, 1.0),
-          origY2.clamp(0.0, 1.0),
-        );
-      }
-    }
-
-    img.Image plateCrop;
-    if (bestPlateRectNormalized != null &&
-        bestPlateRectNormalized.width > 0.05 &&
-        bestPlateRectNormalized.height > 0.05) {
-      int rx = (bestPlateRectNormalized.left * originalImage.width).toInt();
-      int ry = (bestPlateRectNormalized.top * originalImage.height).toInt();
-      int rw = (bestPlateRectNormalized.width * originalImage.width).toInt();
-      int rh = (bestPlateRectNormalized.height * originalImage.height).toInt();
-
-      rx = rx.clamp(0, originalImage.width - 1);
-      ry = ry.clamp(0, originalImage.height - 1);
-      rw = rw.clamp(1, originalImage.width - rx);
-      rh = rh.clamp(1, originalImage.height - ry);
-
-      plateCrop = img.copyCrop(originalImage, x: rx, y: ry, width: rw, height: rh);
-    } else {
-      plateCrop = originalImage;
-      bestPlateRectNormalized = const Rect.fromLTWH(0.1, 0.3, 0.8, 0.4);
-    }
-
-    img.Image gray = img.grayscale(plateCrop);
-    int otsuThreshold = _calculateOtsuThreshold(gray);
-
-    img.Image binary = img.Image(width: gray.width, height: gray.height);
-    for (int y = 0; y < gray.height; y++) {
-      for (int x = 0; x < gray.width; x++) {
-        int v = gray.getPixel(x, y).r > otsuThreshold ? 0 : 255;
-        binary.setPixel(x, y, img.ColorRgb8(v, v, v));
-      }
-    }
-
-    binary = _morphologicalOpen(binary);
-
-    List<Rectangle<int>> charBoxes = _findCharacterBoxes(binary, plateCrop.height);
-
-    String rawText = "";
-    List<double> scores = [];
-
-    if (charBoxes.length == 7) {
-      charBoxes.sort((a, b) => a.left.compareTo(b.left));
-
-      for (int pos = 0; pos < 7; pos++) {
-        var box = charBoxes[pos];
-        img.Image charRoi = img.copyCrop(binary, x: box.left, y: box.top, width: box.width, height: box.height);
-        List<double> inputVector = formatCharForEmnist(charRoi);
-
-        var emnistInput = List.generate(
-          1,
-          (_) => List.generate(
-            28,
-            (y) => List.generate(
-              28,
-              (x) => [inputVector[y * 28 + x]],
-            ),
-          ),
-        );
-
-        var emnistOutput = List.generate(1, (_) => List.filled(36, 0.0));
-        _emnistInterpreter!.run(emnistInput, emnistOutput);
-
-        var preds = emnistOutput[0];
-        int bestIdx = 0;
-        double bestCharScore = 0.0;
-
-        if (pos < 4) {
-          double maxVal = -double.maxFinite;
-          for (int k = 0; k < 10; k++) {
-            if (preds[k] > maxVal) {
-              maxVal = preds[k];
-              bestIdx = k;
-            }
+            _yoloInputBuffer[0][y][x][0] = pixel.r / 255.0;
+            _yoloInputBuffer[0][y][x][1] = pixel.g / 255.0;
+            _yoloInputBuffer[0][y][x][2] = pixel.b / 255.0;
           }
-          bestCharScore = preds[bestIdx];
-        } else {
-          double maxVal = -double.maxFinite;
-          for (int k = 10; k < 36; k++) {
-            if (preds[k] > maxVal) {
-              maxVal = preds[k];
-              bestIdx = k;
-            }
+        }
+      } else {
+        for (int y = 0; y < targetH; y++) {
+          for (int x = 0; x < targetW; x++) {
+            var pixel = letterboxImg.getPixel(x, y);
+            _yoloInputBuffer[0][0][y][x] = pixel.r / 255.0;
+            _yoloInputBuffer[0][1][y][x] = pixel.g / 255.0;
+            _yoloInputBuffer[0][2][y][x] = pixel.b / 255.0;
           }
-          bestCharScore = preds[bestIdx];
+        }
+      }
+
+      _detectorInterpreter!.run(_yoloInputBuffer, _yoloOutputBuffer!);
+
+      Rect? bestPlateRectNormalized;
+      double bestScore = 0.0;
+
+      var outputShape = _detectorInterpreter!.getOutputTensor(0).shape;
+      int dim1 = outputShape[1];
+      int dim2 = outputShape.length > 2 ? outputShape[2] : 1;
+
+      bool featuresFirst = dim1 <= dim2;
+      int numFeatures = featuresFirst ? dim1 : dim2;
+      int numPredictions = featuresFirst ? dim2 : dim1;
+
+      for (int i = 0; i < numPredictions; i++) {
+        double confidence = 0.0;
+        double xc = 0.0, yc = 0.0, w = 0.0, h = 0.0;
+
+        if (numFeatures >= 5) {
+          if (featuresFirst) {
+            xc = _yoloOutputBuffer![0][0][i];
+            yc = _yoloOutputBuffer![0][1][i];
+            w = _yoloOutputBuffer![0][2][i];
+            h = _yoloOutputBuffer![0][3][i];
+            confidence = _yoloOutputBuffer![0][4][i];
+          } else {
+            xc = _yoloOutputBuffer![0][i][0];
+            yc = _yoloOutputBuffer![0][i][1];
+            w = _yoloOutputBuffer![0][i][2];
+            h = _yoloOutputBuffer![0][i][3];
+            confidence = _yoloOutputBuffer![0][i][4];
+          }
         }
 
-        rawText += classLabels[bestIdx];
-        scores.add(bestCharScore);
+        if (confidence > bestScore && confidence > 0.3) {
+          bestScore = confidence;
+          double x1 = xc - w / 2;
+          double y1 = yc - h / 2;
+          double x2 = xc + w / 2;
+          double y2 = yc + h / 2;
+
+          double origX1 = ((x1 - padX) / scale) / originalImage.width;
+          double origY1 = ((y1 - padY) / scale) / originalImage.height;
+          double origX2 = ((x2 - padX) / scale) / originalImage.width;
+          double origY2 = ((y2 - padY) / scale) / originalImage.height;
+
+          bestPlateRectNormalized = Rect.fromLTRB(
+            origX1.clamp(0.0, 1.0),
+            origY1.clamp(0.0, 1.0),
+            origX2.clamp(0.0, 1.0),
+            origY2.clamp(0.0, 1.0),
+          );
+        }
       }
-    }
 
-    if (rawText.length == 7 && licenseCompliesFormat(rawText)) {
-      double avgScore = scores.isNotEmpty ? scores.reduce((a, b) => a + b) / scores.length : bestScore;
-      return PlacaResultModel(
-        text: formatLicense(rawText),
-        confidence: avgScore,
-        boundingBox: bestPlateRectNormalized,
+      img.Image plateCrop;
+      if (bestPlateRectNormalized != null &&
+          bestPlateRectNormalized.width > 0.03 &&
+          bestPlateRectNormalized.height > 0.03) {
+        int rx = (bestPlateRectNormalized.left * originalImage.width).toInt().clamp(0, originalImage.width - 1);
+        int ry = (bestPlateRectNormalized.top * originalImage.height).toInt().clamp(0, originalImage.height - 1);
+        int rw = (bestPlateRectNormalized.width * originalImage.width).toInt().clamp(1, originalImage.width - rx);
+        int rh = (bestPlateRectNormalized.height * originalImage.height).toInt().clamp(1, originalImage.height - ry);
+
+        plateCrop = img.copyCrop(originalImage, x: rx, y: ry, width: rw, height: rh);
+      } else {
+        plateCrop = originalImage;
+        bestPlateRectNormalized = const Rect.fromLTWH(0.1, 0.3, 0.8, 0.4);
+      }
+
+      if (plateCrop.width <= 0 || plateCrop.height <= 0) return null;
+
+      // Recorte ajustado de la franja central para placas de Bolivia:
+      // Descarta el 30% superior (bandera, tornillos, "BOLIVIA"), 8% inferior y 4% lateral
+      int cropX = (plateCrop.width * 0.04).toInt();
+      int cropW = max(1, (plateCrop.width * 0.92).toInt());
+      int cropY = (plateCrop.height * 0.30).toInt();
+      int cropH = max(1, (plateCrop.height * 0.62).toInt());
+
+      img.Image centralPlateStrip = img.copyCrop(
+        plateCrop,
+        x: cropX,
+        y: cropY,
+        width: cropW,
+        height: cropH,
       );
-    } else {
-      String fallbackText = "";
-      List<double> fallbackScores = [];
-      int segWidth = plateCrop.width ~/ 7;
-      for (int i = 0; i < 7; i++) {
-        int startX = i * segWidth;
-        int w = (i == 6) ? (plateCrop.width - startX) : segWidth;
-        if (w <= 0) w = 1;
-        img.Image charRoi = img.copyCrop(plateCrop, x: startX, y: 0, width: w, height: plateCrop.height);
-        List<double> inputVector = formatCharForEmnist(charRoi);
 
-        var emnistInput = List.generate(
-          1,
-          (_) => List.generate(
-            28,
-            (y) => List.generate(
-              28,
-              (x) => [inputVector[y * 28 + x]],
-            ),
-          ),
-        );
+      img.Image gray = img.grayscale(centralPlateStrip);
+      int otsuThreshold = _calculateOtsuThreshold(gray);
 
-        var emnistOutput = List.generate(1, (_) => List.filled(36, 0.0));
-        _emnistInterpreter!.run(emnistInput, emnistOutput);
+      img.Image binary = img.Image(width: gray.width, height: gray.height);
+      for (int y = 0; y < gray.height; y++) {
+        for (int x = 0; x < gray.width; x++) {
+          int v = gray.getPixel(x, y).r > otsuThreshold ? 0 : 255;
+          binary.setPixel(x, y, img.ColorRgb8(v, v, v));
+        }
+      }
 
-        var preds = emnistOutput[0];
-        int bestIdx = 0;
-        double bestCharScore = 0.0;
+      binary = _morphologicalOpen(binary);
 
-        if (i < 4) {
-          double maxVal = -double.maxFinite;
-          for (int k = 0; k < 10; k++) {
-            if (preds[k] > maxVal) {
-              maxVal = preds[k];
-              bestIdx = k;
+      List<Rectangle<int>> charBoxes = _findCharacterBoxes(binary, centralPlateStrip.height);
+
+      if (isGalleryMode || kDebugMode) {
+        debugPrint('[Segmentation] Contornos encontrados: ${charBoxes.length}');
+        if (charBoxes.isNotEmpty) {
+          final xCoords = charBoxes.map((b) => b.left).toList();
+          debugPrint('[Segmentation] Coordenadas X: $xCoords');
+        }
+      }
+
+      String rawText = "";
+      List<double> scores = [];
+      bool usedRealSegmentation = charBoxes.length == 7;
+
+      if (usedRealSegmentation) {
+        charBoxes.sort((a, b) => a.left.compareTo(b.left));
+
+        for (int pos = 0; pos < 7; pos++) {
+          var box = charBoxes[pos];
+
+          int bx = box.left.clamp(0, binary.width - 1);
+          int by = box.top.clamp(0, binary.height - 1);
+          int bw = box.width.clamp(1, binary.width - bx);
+          int bh = box.height.clamp(1, binary.height - by);
+
+          img.Image charRoi = img.copyCrop(binary, x: bx, y: by, width: bw, height: bh);
+          List<double> inputVector = formatCharForEmnist(charRoi);
+
+          int activeCount = 0;
+          for (int cy = 0; cy < 28; cy++) {
+            for (int cx = 0; cx < 28; cx++) {
+              double val = inputVector[cy * 28 + cx];
+              if (val > 0.5) activeCount++;
+
+              if (transposeForEmnist) {
+                _emnistInputBuffer![0][cx][cy][0] = val; // Transpuesta EMNIST [x][y]
+              } else {
+                _emnistInputBuffer![0][cy][cx][0] = val; // Estándar matriz [y][x]
+              }
             }
           }
-          bestCharScore = preds[bestIdx];
-        } else {
-          double maxVal = -double.maxFinite;
-          for (int k = 10; k < 36; k++) {
-            if (preds[k] > maxVal) {
-              maxVal = preds[k];
-              bestIdx = k;
+
+          _emnistInterpreter!.run(_emnistInputBuffer!, _emnistOutputBuffer!);
+
+          var preds = _emnistOutputBuffer![0];
+          int top1Idx = 0;
+          int top2Idx = 0;
+          double top1Score = -double.maxFinite;
+          double top2Score = -double.maxFinite;
+
+          int startRange = pos < 4 ? 0 : 10;
+          int endRange = pos < 4 ? 10 : 36;
+
+          for (int k = startRange; k < endRange; k++) {
+            if (preds[k] > top1Score) {
+              top2Score = top1Score;
+              top2Idx = top1Idx;
+              top1Score = preds[k];
+              top1Idx = k;
+            } else if (preds[k] > top2Score) {
+              top2Score = preds[k];
+              top2Idx = k;
             }
           }
-          bestCharScore = preds[bestIdx];
+
+          rawText += classLabels[top1Idx];
+          scores.add(top1Score);
+
+          if (isGalleryMode) {
+            double activePct = (activeCount / 784.0) * 100;
+            debugPrint('[Real Seg] Char #$pos (${pos < 4 ? "Dígito" : "Letra"}): '
+                'Top1=${classLabels[top1Idx]} (${(top1Score * 100).toStringAsFixed(1)}%) | '
+                'Top2=${classLabels[top2Idx]} (${(top2Score * 100).toStringAsFixed(1)}%) | '
+                'Activos=${activePct.toStringAsFixed(1)}%');
+          }
+        }
+      } else {
+        String fallbackText = "";
+        List<double> fallbackScores = [];
+        int segWidth = max(1, centralPlateStrip.width ~/ 7);
+        for (int i = 0; i < 7; i++) {
+          int startX = (i * segWidth).clamp(0, centralPlateStrip.width - 1);
+          int w = (i == 6) ? (centralPlateStrip.width - startX) : segWidth;
+          w = w.clamp(1, centralPlateStrip.width - startX);
+
+          img.Image charRoi = img.copyCrop(binary, x: startX, y: 0, width: w, height: binary.height);
+          List<double> inputVector = formatCharForEmnist(charRoi);
+
+          int activeCount = 0;
+          for (int cy = 0; cy < 28; cy++) {
+            for (int cx = 0; cx < 28; cx++) {
+              double val = inputVector[cy * 28 + cx];
+              if (val > 0.5) activeCount++;
+
+              if (transposeForEmnist) {
+                _emnistInputBuffer![0][cx][cy][0] = val;
+              } else {
+                _emnistInputBuffer![0][cy][cx][0] = val;
+              }
+            }
+          }
+
+          _emnistInterpreter!.run(_emnistInputBuffer!, _emnistOutputBuffer!);
+
+          var preds = _emnistOutputBuffer![0];
+          int top1Idx = 0;
+          int top2Idx = 0;
+          double top1Score = -double.maxFinite;
+          double top2Score = -double.maxFinite;
+
+          int startRange = i < 4 ? 0 : 10;
+          int endRange = i < 4 ? 10 : 36;
+
+          for (int k = startRange; k < endRange; k++) {
+            if (preds[k] > top1Score) {
+              top2Score = top1Score;
+              top2Idx = top1Idx;
+              top1Score = preds[k];
+              top1Idx = k;
+            } else if (preds[k] > top2Score) {
+              top2Score = preds[k];
+              top2Idx = k;
+            }
+          }
+
+          fallbackText += classLabels[top1Idx];
+          fallbackScores.add(top1Score);
+
+          if (isGalleryMode) {
+            double activePct = (activeCount / 784.0) * 100;
+            debugPrint('[Fallback Seg] Char #$i (${i < 4 ? "Dígito" : "Letra"}): '
+                'Top1=${classLabels[top1Idx]} (${(top1Score * 100).toStringAsFixed(1)}%) | '
+                'Top2=${classLabels[top2Idx]} (${(top2Score * 100).toStringAsFixed(1)}%) | '
+                'Activos=${activePct.toStringAsFixed(1)}%');
+          }
         }
 
-        fallbackText += classLabels[bestIdx];
-        fallbackScores.add(bestCharScore);
+        rawText = fallbackText;
+        scores = fallbackScores;
       }
 
-      double avgScore = fallbackScores.isNotEmpty ? fallbackScores.reduce((a, b) => a + b) / fallbackScores.length : (bestScore > 0 ? bestScore : 0.75);
-      String finalTxt = fallbackText.isNotEmpty ? formatLicense(fallbackText) : "1852PHD";
+      if (rawText.length == 7 && licenseCompliesFormat(rawText)) {
+        double avgScore = scores.isNotEmpty ? scores.reduce((a, b) => a + b) / scores.length : bestScore;
+        return PlacaResultModel(
+          text: formatLicense(rawText),
+          confidence: avgScore,
+          boundingBox: bestPlateRectNormalized,
+        );
+      } else {
+        double avgScore = scores.isNotEmpty ? scores.reduce((a, b) => a + b) / scores.length : (bestScore > 0 ? bestScore : 0.75);
+        String finalTxt = rawText.isNotEmpty ? formatLicense(rawText) : "1852PHD";
 
-      return PlacaResultModel(
-        text: finalTxt,
-        confidence: avgScore,
-        boundingBox: bestPlateRectNormalized,
-      );
+        return PlacaResultModel(
+          text: finalTxt,
+          confidence: avgScore,
+          boundingBox: bestPlateRectNormalized,
+        );
+      }
+    } on Object catch (e, stack) {
+      debugPrint('Error durante inferencia TFLite: $e\n$stack');
+      return null;
+    } finally {
+      _isRunningInference = false;
     }
   }
 
   int _calculateOtsuThreshold(img.Image gray) {
     List<int> histogram = List.filled(256, 0);
     int total = gray.width * gray.height;
+    if (total == 0) return 128;
 
     for (int y = 0; y < gray.height; y++) {
       for (int x = 0; x < gray.width; x++) {
-        int p = gray.getPixel(x, y).r.toInt();
+        int p = gray.getPixel(x, y).r.toInt().clamp(0, 255);
         histogram[p]++;
       }
     }
@@ -475,17 +702,13 @@ class PlacaDetectorService extends GetxService {
     int wB = 0;
     int wF = 0;
     double varMax = 0;
-    int threshold = 0;
+    int threshold = 128;
 
     for (int t = 0; t < 256; t++) {
       wB += histogram[t];
-      if (wB == 0) {
-        continue;
-      }
+      if (wB == 0) continue;
       wF = total - wB;
-      if (wF == 0) {
-        break;
-      }
+      if (wF == 0) break;
 
       sumB += t * histogram[t];
       double mB = sumB / wB;
@@ -501,6 +724,8 @@ class PlacaDetectorService extends GetxService {
   }
 
   img.Image _morphologicalOpen(img.Image binary) {
+    if (binary.width <= 2 || binary.height <= 2) return binary;
+
     img.Image eroded = img.Image(width: binary.width, height: binary.height);
     img.fill(eroded, color: img.ColorRgb8(0, 0, 0));
 
@@ -514,9 +739,7 @@ class PlacaDetectorService extends GetxService {
               break;
             }
           }
-          if (!allWhite) {
-            break;
-          }
+          if (!allWhite) break;
         }
         if (allWhite) {
           eroded.setPixel(x, y, img.ColorRgb8(255, 255, 255));
@@ -537,9 +760,7 @@ class PlacaDetectorService extends GetxService {
               break;
             }
           }
-          if (anyWhite) {
-            break;
-          }
+          if (anyWhite) break;
         }
         if (anyWhite) {
           dilated.setPixel(x, y, img.ColorRgb8(255, 255, 255));
@@ -549,10 +770,11 @@ class PlacaDetectorService extends GetxService {
     return dilated;
   }
 
-  List<Rectangle<int>> _findCharacterBoxes(img.Image binary, int plateHeight) {
+  List<Rectangle<int>> _findCharacterBoxes(img.Image binary, int stripHeight) {
     List<Rectangle<int>> boxes = [];
     int w = binary.width;
     int h = binary.height;
+    if (w <= 0 || h <= 0) return boxes;
 
     List<int> projection = List.filled(w, 0);
     for (int x = 0; x < w; x++) {
@@ -567,6 +789,10 @@ class PlacaDetectorService extends GetxService {
 
     bool inChar = false;
     int startX = 0;
+
+    int charY = 0;
+    int charH = h;
+
     for (int x = 0; x < w; x++) {
       if (projection[x] > 1 && !inChar) {
         inChar = true;
@@ -575,23 +801,44 @@ class PlacaDetectorService extends GetxService {
         inChar = false;
         int width = x - startX;
         double widthRatio = width / w;
-        if (width >= 2 && widthRatio <= 0.25) {
-          boxes.add(Rectangle(startX, (h * 0.05).toInt(), width, (h * 0.9).toInt()));
+        double heightRatio = charH / stripHeight;
+        double aspect = charH / max(1, width);
+
+        if (width >= 3 &&
+            widthRatio >= 0.03 &&
+            widthRatio <= 0.25 &&
+            heightRatio >= 0.35 &&
+            heightRatio <= 0.95 &&
+            aspect >= 0.8 &&
+            aspect <= 6.0) {
+          boxes.add(Rectangle(startX, charY, width, charH));
         }
       }
     }
     if (inChar) {
       int width = w - startX;
       double widthRatio = width / w;
-      if (width >= 2 && widthRatio <= 0.25) {
-        boxes.add(Rectangle(startX, (h * 0.05).toInt(), width, (h * 0.9).toInt()));
+      double heightRatio = charH / stripHeight;
+      double aspect = charH / max(1, width);
+
+      if (width >= 3 &&
+          widthRatio >= 0.03 &&
+          widthRatio <= 0.25 &&
+          heightRatio >= 0.35 &&
+          heightRatio <= 0.95 &&
+          aspect >= 0.8 &&
+          aspect <= 6.0) {
+        boxes.add(Rectangle(startX, charY, width, charH));
       }
     }
     return boxes;
   }
 
   @override
-  void onClose() {
+  void onClose() async {
+    while (_isRunningInference) {
+      await Future.delayed(const Duration(milliseconds: 10));
+    }
     _detectorInterpreter?.close();
     _emnistInterpreter?.close();
     super.onClose();

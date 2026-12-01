@@ -20,7 +20,7 @@ import '../services/placa_detector_service.dart';
 ///
 /// **Métodos Modo Cámara:**
 /// - `initCamera()`: Inicializa el visor de cámara en reposo (sin escaneo).
-/// - `startCameraScan()`: Activa el escaneo en tiempo real (procesa ~1 cuadro cada 250 ms).
+/// - `startCameraScan()`: Activa el escaneo en tiempo real (procesa ~1 cuadro cada 450 ms).
 /// - `stopCameraScan()`: Detiene el flujo de imágenes del escaneo.
 /// - `resetCameraScan()`: Limpia los resultados actuales y reactiva el escaneo en vivo.
 /// - `disposeCamera()`: Detiene y libera los recursos de la cámara.
@@ -53,6 +53,7 @@ class PlacaController extends GetxController {
   final RxString cameraStatusMessage = 'Cámara lista. Presione "Escanear placa"'.obs;
 
   bool _isStreamBusy = false;
+  bool _isDisposed = false;
   int _lastFrameTime = 0;
 
   // --- ESTADO MODO GALERÍA ---
@@ -68,6 +69,7 @@ class PlacaController extends GetxController {
   // ==========================================
 
   Future<void> initCamera() async {
+    _isDisposed = false;
     if (isCameraInitialized.value && cameraController != null) return;
 
     try {
@@ -81,6 +83,12 @@ class PlacaController extends GetxController {
         );
 
         await cameraController!.initialize();
+        if (_isDisposed) {
+          await cameraController?.dispose();
+          cameraController = null;
+          return;
+        }
+
         isCameraInitialized.value = true;
         isScanning.value = false;
         cameraStatusMessage.value = 'Cámara lista. Presione "Escanear placa"';
@@ -88,13 +96,14 @@ class PlacaController extends GetxController {
       } else {
         cameraStatusMessage.value = 'No se encontraron cámaras disponibles.';
       }
-    } catch (e) {
+    } on Object catch (e, stack) {
       cameraStatusMessage.value = 'Error al inicializar la cámara: $e';
+      debugPrint('Error en initCamera: $e\n$stack');
     }
   }
 
   void startCameraScan() {
-    if (!isCameraInitialized.value || cameraController == null) return;
+    if (_isDisposed || !isCameraInitialized.value || cameraController == null) return;
     if (isScanning.value) return;
 
     isScanning.value = true;
@@ -103,26 +112,34 @@ class PlacaController extends GetxController {
     cameraPlateBoundingBox.value = null;
     cameraStatusMessage.value = 'Escaneando placa en tiempo real...';
 
-    cameraController!.startImageStream((CameraImage image) {
-      if (!isScanning.value) return;
-      if (_isStreamBusy) return;
+    try {
+      cameraController!.startImageStream((CameraImage image) {
+        if (_isDisposed || !isScanning.value || cameraController == null) return;
+        if (_isStreamBusy) return;
 
-      final now = DateTime.now().millisecondsSinceEpoch;
-      // Intervalo mínimo de ~250 ms entre análisis para no saturar la CPU
-      if (now - _lastFrameTime < 250) return;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        // Intervalo de ~450 ms para fluidez y ahorro de CPU
+        if (now - _lastFrameTime < 450) return;
 
-      _isStreamBusy = true;
-      _lastFrameTime = now;
+        _isStreamBusy = true;
+        _lastFrameTime = now;
 
-      _processCameraFrame(image, cameras[0].sensorOrientation);
-    });
+        _processCameraFrame(image, cameras[0].sensorOrientation);
+      });
+    } on Object catch (e, stack) {
+      debugPrint('Error al iniciar stream de cámara: $e\n$stack');
+      isScanning.value = false;
+    }
   }
 
   Future<void> _processCameraFrame(CameraImage image, int sensorOrientation) async {
     try {
+      if (_isDisposed || cameraController == null) return;
       final result = await _detectorService.processCameraImage(image, sensorOrientation);
+      
+      if (_isDisposed || cameraController == null) return;
+
       if (result != null && isScanning.value) {
-        // Al detectar una placa válida con suficiente confianza, detener escaneo automáticamente y congelar
         if (result.text.isNotEmpty &&
             result.text != 'NO DETECTADO' &&
             result.text != 'ERROR' &&
@@ -136,8 +153,8 @@ class PlacaController extends GetxController {
           await stopCameraScan();
         }
       }
-    } catch (e) {
-      debugPrint('Error en stream de cámara: $e');
+    } on Object catch (e, stack) {
+      debugPrint('Error en _processCameraFrame: $e\n$stack');
     } finally {
       _isStreamBusy = false;
     }
@@ -145,17 +162,20 @@ class PlacaController extends GetxController {
 
   Future<void> stopCameraScan() async {
     isScanning.value = false;
-    if (cameraController != null && cameraController!.value.isStreamingImages) {
+    if (cameraController != null) {
       try {
-        await cameraController!.stopImageStream();
-      } catch (e) {
-        debugPrint('Error al detener stream de cámara: $e');
+        if (cameraController!.value.isStreamingImages) {
+          await cameraController!.stopImageStream();
+        }
+      } on Object catch (e, stack) {
+        debugPrint('Error al detener stream de cámara: $e\n$stack');
       }
     }
   }
 
   void resetCameraScan() {
     stopCameraScan().then((_) {
+      if (_isDisposed) return;
       cameraDetectedText.value = '';
       cameraConfidenceScore.value = 0.0;
       cameraPlateBoundingBox.value = null;
@@ -164,13 +184,33 @@ class PlacaController extends GetxController {
   }
 
   Future<void> disposeCamera() async {
-    await stopCameraScan();
+    _isDisposed = true;
+    isScanning.value = false;
+
+    int timeouts = 0;
+    while (_isStreamBusy && timeouts < 25) {
+      await Future.delayed(const Duration(milliseconds: 20));
+      timeouts++;
+    }
+
     if (cameraController != null) {
-      await cameraController!.dispose();
+      try {
+        if (cameraController!.value.isStreamingImages) {
+          await cameraController!.stopImageStream();
+        }
+      } on Object catch (e, stack) {
+        debugPrint('Error al detener image stream en disposeCamera: $e\n$stack');
+      }
+
+      try {
+        await cameraController!.dispose();
+      } on Object catch (e, stack) {
+        debugPrint('Error al liberar CameraController en disposeCamera: $e\n$stack');
+      }
       cameraController = null;
     }
+
     isCameraInitialized.value = false;
-    isScanning.value = false;
     cameraDetectedText.value = '';
     cameraConfidenceScore.value = 0.0;
     cameraPlateBoundingBox.value = null;
@@ -193,8 +233,9 @@ class PlacaController extends GetxController {
         galleryPlateBoundingBox.value = null;
         galleryStatusMessage.value = 'Imagen cargada. Presione "Escanear imagen"';
       }
-    } catch (e) {
+    } on Object catch (e, stack) {
       galleryStatusMessage.value = 'Error al abrir la galería: $e';
+      debugPrint('Error en pickGalleryImage: $e\n$stack');
     }
   }
 
@@ -217,10 +258,11 @@ class PlacaController extends GetxController {
         galleryPlateBoundingBox.value = null;
         galleryStatusMessage.value = 'No se encontró una placa válida.';
       }
-    } catch (e) {
+    } on Object catch (e, stack) {
       galleryDetectedText.value = 'ERROR';
       galleryConfidenceScore.value = 0.0;
       galleryStatusMessage.value = 'Error en análisis: $e';
+      debugPrint('Error en scanGalleryImage: $e\n$stack');
     } finally {
       isGalleryProcessing.value = false;
     }
